@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: offloader-server
+  namespace: agent-offloader-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: offloader-server
+  template:
+    metadata:
+      labels:
+        app: offloader-server
+    spec:
+      serviceAccountName: offloader-server
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: ghcr.io/secureta/agent-offloader-server:v0.1.0
+          args:
+            - "--listen=:8080"
+            - "--control-plane-namespace=agent-offloader-system"
+            # Replace with your OIDC issuer & client ID in production:
+            - "--oidc-issuer=https://accounts.google.com"
+            - "--oidc-client-id=YOUR_OIDC_CLIENT_ID"
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: offloader-server
+  namespace: agent-offloader-system
+spec:
+  selector:
+    app: offloader-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080

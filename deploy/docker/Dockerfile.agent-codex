@@ -1,0 +1,41 @@
+FROM golang:1.26 AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/offloader-sidecar ./cmd/offloader-sidecar
+
+FROM node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Codex CLI globally.
+RUN npm install -g @openai/codex
+
+# Install herdr-core (hc) into /usr/local/bin.
+RUN curl -fsSL https://releases.herdr.dev/core/install.sh | HC_INSTALL_DIR=/usr/local/bin sh \
+    && hc --version
+
+COPY --from=builder /out/offloader-sidecar /usr/local/bin/offloader-sidecar
+
+RUN groupadd -g 1000 agent || true \
+    && useradd -u 1000 -g 1000 -m -s /bin/bash agent || true \
+    && mkdir -p /workspace /run/offloader-creds /tmp/xdg-runtime /tmp/xdg-config /tmp/xdg-data \
+    && chown -R 1000:1000 /workspace /run/offloader-creds /tmp/xdg-runtime /tmp/xdg-config /tmp/xdg-data
+
+# Keep herdr-core runtime/socket paths under writable /tmp so the container
+# works cleanly under Kubernetes PSS restricted / non-root UID 1000.
+ENV HOME=/tmp/home \
+    XDG_RUNTIME_DIR=/tmp/xdg-runtime \
+    XDG_CONFIG_HOME=/tmp/xdg-config \
+    XDG_DATA_HOME=/tmp/xdg-data
+
+USER 1000:1000
+WORKDIR /workspace
+EXPOSE 9090
+
+ENTRYPOINT ["/usr/local/bin/offloader-sidecar"]
