@@ -17,17 +17,15 @@ Kubernetes 上に **対話型コーディングエージェント**（Codex CLI 
 
 ## クイックスタート
 
+### 1. OIDC プロバイダ（Pocket ID 等）でログインして使う場合
+
+Pocket ID で Public Client（PKCE 有効、Callback URL: `http://127.0.0.1:8400/callback`）を作成し、CLI からブラウザ（Passkey）でログインします。
+
 ```bash
-# ビルド & テスト
-make test
-make build
-
-# Control Plane をローカル開発モードで起動（kubeconfig 使用）
-./bin/offloader-server --dev-auth --listen :8080
-
-# クライアントから Codex セッションをオフロード
-export OFFLOADER_SERVER=http://127.0.0.1:8080
-export OFFLOADER_TOKEN=dev:alice
+./bin/offloader login \
+  --issuer https://id.example.com \
+  --client-id <pocket-id-client-id> \
+  --server https://offloader.example.com
 
 ./bin/offloader run --agent codex "failing test を修正して"
 ./bin/offloader list
@@ -36,6 +34,22 @@ export OFFLOADER_TOKEN=dev:alice
 ./bin/offloader diff <session-id>
 ./bin/offloader pull <session-id>
 ./bin/offloader rm <session-id>
+```
+
+### 2. ローカル開発モード（`--dev-auth`）
+
+```bash
+# ビルド & テスト
+go test -v ./...
+go build -o bin/ ./cmd/...
+
+# Control Plane をローカル開発モードで起動（kubeconfig 使用）
+./bin/offloader-server --dev-auth --listen :8080
+
+# クライアントから Codex セッションをオフロード
+export OFFLOADER_SERVER=http://127.0.0.1:8080
+export OFFLOADER_TOKEN=dev:alice
+./bin/offloader run --agent codex "failing test を修正して"
 ```
 
 ## ライセンス

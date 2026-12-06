@@ -21,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/secureta/agent-offloader/pkg/adapter"
+	"github.com/secureta/agent-offloader/pkg/auth"
 	"github.com/secureta/agent-offloader/pkg/crypto"
 	"github.com/secureta/agent-offloader/pkg/protocol"
 	"github.com/secureta/agent-offloader/pkg/workspace"
@@ -32,14 +33,37 @@ type apiClient struct {
 	http    *http.Client
 }
 
-func newAPIClient() *apiClient {
+func newAPIClient(ctx context.Context) *apiClient {
 	base := strings.TrimRight(os.Getenv("OFFLOADER_SERVER"), "/")
+	token := os.Getenv("OFFLOADER_TOKEN")
+
+	// Fallback to local OIDC login session (~/.config/agent-offloader/session.json)
+	// with automatic refresh_token exchange when the id_token is near expiry.
+	if token == "" || base == "" {
+		if path, err := auth.DefaultSessionPath(); err == nil {
+			if sess, err := auth.LoadLocalSession(path); err == nil {
+				if base == "" && sess.Server != "" {
+					base = strings.TrimRight(sess.Server, "/")
+				}
+				if token == "" {
+					if time.Until(sess.ExpiresAt) < time.Minute && sess.RefreshToken != "" {
+						if refreshed, rerr := auth.RefreshLocalSession(ctx, nil, sess); rerr == nil {
+							_ = auth.SaveLocalSession(path, refreshed)
+							sess = refreshed
+						}
+					}
+					token = sess.IDToken
+				}
+			}
+		}
+	}
+
 	if base == "" {
 		base = "http://127.0.0.1:8080"
 	}
 	return &apiClient{
 		baseURL: base,
-		token:   os.Getenv("OFFLOADER_TOKEN"),
+		token:   token,
 		http:    &http.Client{Timeout: 3 * time.Minute},
 	}
 }
@@ -50,8 +74,27 @@ func main() {
 		os.Exit(1)
 	}
 
-	c := newAPIClient()
 	ctx := context.Background()
+
+	switch os.Args[1] {
+	case "login":
+		if err := cmdLogin(ctx, os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	case "logout":
+		if err := cmdLogout(); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	case "-h", "--help", "help":
+		usage()
+		return
+	}
+
+	c := newAPIClient(ctx)
 
 	var err error
 	switch os.Args[1] {
@@ -79,9 +122,6 @@ func main() {
 		err = cmdPull(ctx, c, os.Args[2:])
 	case "rm":
 		err = cmdRm(ctx, c, os.Args[2:])
-	case "-h", "--help", "help":
-		usage()
-		return
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n\n", os.Args[1])
 		usage()
@@ -98,10 +138,14 @@ func usage() {
 	fmt.Print(`offloader - Offload interactive coding agents to isolated Kubernetes Pods
 
 Environment:
-  OFFLOADER_SERVER   Control Plane URL (default: http://127.0.0.1:8080)
-  OFFLOADER_TOKEN    OIDC Bearer token (or dev:<username> in --dev-auth mode)
+  OFFLOADER_SERVER   Control Plane URL (overrides saved login session)
+  OFFLOADER_TOKEN    OIDC Bearer token (overrides saved login session; or dev:<user>)
 
 Commands:
+  login --issuer <url> --client-id <id> [--server <url>] [--callback-port 8400]
+      Authenticate with an OIDC provider (e.g. Pocket ID) using PKCE in your browser.
+  logout
+      Remove the saved local OIDC login session.
   run [--agent codex] [--dir .] [--ttl 2h] [--attach] "<task>"
       Create an isolated Pod, E2E-encrypt a short-lived OAuth token, upload
       workspace, and start the interactive agent via herdr-core.
@@ -128,6 +172,55 @@ Commands:
   rm <session-id>
       Wipe ephemeral credentials and delete the session Pod.
 `)
+}
+
+func cmdLogin(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	issuer := fs.String("issuer", os.Getenv("OFFLOADER_OIDC_ISSUER"), "OIDC issuer URL (e.g. https://id.example.com)")
+	clientID := fs.String("client-id", os.Getenv("OFFLOADER_OIDC_CLIENT_ID"), "OIDC public client ID")
+	serverURL := fs.String("server", os.Getenv("OFFLOADER_SERVER"), "Control Plane URL to save with this login")
+	callbackPort := fs.Int("callback-port", 8400, "Localhost callback port (register http://127.0.0.1:<port>/callback)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *issuer == "" || *clientID == "" {
+		return fmt.Errorf("usage: offloader login --issuer <url> --client-id <id> [--server <url>] [--callback-port 8400]")
+	}
+
+	loginCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	sess, err := auth.LoginPKCE(loginCtx, auth.LoginConfig{
+		Issuer:       *issuer,
+		ClientID:     *clientID,
+		Server:       *serverURL,
+		CallbackPort: *callbackPort,
+	})
+	if err != nil {
+		return err
+	}
+
+	path, err := auth.DefaultSessionPath()
+	if err != nil {
+		return err
+	}
+	if err := auth.SaveLocalSession(path, sess); err != nil {
+		return err
+	}
+	fmt.Printf("Logged in to %s (session saved to %s, expires %s)\n", sess.Issuer, path, sess.ExpiresAt.Local().Format(time.RFC3339))
+	return nil
+}
+
+func cmdLogout() error {
+	path, err := auth.DefaultSessionPath()
+	if err != nil {
+		return err
+	}
+	if err := crypto.SecureRemoveFile(path); err != nil {
+		return err
+	}
+	fmt.Printf("Removed local OIDC session (%s)\n", path)
+	return nil
 }
 
 func cmdRun(ctx context.Context, c *apiClient, args []string) error {
